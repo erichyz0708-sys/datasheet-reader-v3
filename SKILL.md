@@ -69,6 +69,8 @@ python scripts/pdf_inspect.py render "<pdf>" --spec "4;10:0,0.1,1,0.6@300" --out
 
 `scan` 的 `packages`、`ordering_pages` 是候选，需核对订购表。`render_pages` 包含大幅图像和密集矢量页，只复看与问题相关的页。批量渲染按返回的 `spec_index` 和 `path` 取图。`extract --tables` 的 `table_contexts` 给出邻近文字，复核适用范围及续表页首条件，禁止跨表直接套用。
 
+若手册明确声明完整 Register Map 或 OTP 配置表位于外部配套文档（如《Programmer's Guide》《Reference Manual》），直接声明该部分缺失并停止全册地毯式寄存器搜索，仅记录本手册中已出现的寄存器摘要及配套文档名称。
+
 ## 3. 工程知识库
 
 根据器件类型，只读对应文件中与当前问题相关的小节：

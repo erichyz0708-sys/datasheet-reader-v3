@@ -46,10 +46,190 @@ SECTION_TOPICS: dict[str, str] = {
 
 
 PACKAGE = re.compile(
-    r"(?<![A-Z0-9])(?:(?:[VLHTWUXF]{0,3}|PQ|MQ)(?:QFN|QFP|DFN|BGA|CSP|SOP|SON)|SOIC|SOT|(?-i:TO)(?=-?\d)|DIP|TSSOP|MSOP)"
-    r"(?:[- ]?\d{1,3}(?:-\d{1,3})?[A-Z]?)?(?![A-Z0-9])", re.I)
+    r"(?<![A-Z0-9])(?:"
+    r"\d{1,3}[- ]?bump[- ]?(?:WLCSP|WLP|DSBGA|LFBGA|TFBGA|FBGA|uBGA|BGA|CSP)"
+    r"|\d{1,3}[- ]?(?:WLCSP|WLP|DSBGA)"
+    r"|(?:[VLHTWUXF]{0,3}|PQ|MQ|DS|U)(?:QFN|QFP|DFN|BGA|CSP|SOP|SON)"
+    r"|WLCSP|WLP|SOIC|SOT|(?-i:TO)(?=-?\d)|DIP|TSSOP|MSOP"
+    r")(?:[- ]?\d{1,3}(?:-\d{1,3})?[A-Z]?)?(?!\.\d)(?![A-Z0-9])", re.I)
 CONDITION = re.compile(
     r"unless|specified|conditions?|[<>≤≥=±]|test temperature|除非|条件|另有|另行|如无|典型值", re.I)
+MERGED_COL_RE = re.compile(
+    r"\b(?:MIN\s+TYP\s+MAX|MIN\s+MAX|MIN\s+TYP|TYP\s+MAX)\b|最小值?\s+典型值?\s+最大值?", re.I)
+TOC_HEADER_RE = re.compile(r"\b(?:table\s+of\s+contents|contents)\b|目录", re.I)
+TOC_DOT_LINE_RE = re.compile(
+    r"^\s*([A-Za-z0-9\u4e00-\u9fff][A-Za-z0-9\u4e00-\u9fff /&(),._\-—–:'+#]{1,100}?)"
+    r"\s*(?:(?:\.\s*){4,}|[…_]{3,})\s*(\d{1,4})\s*$"
+)
+TOC_UNIT_TOKEN_RE = re.compile(
+    r"^(?:[munp]?V|kV|mA|[upnµμ]A|m?W|[kMG]?Hz|[mMk]?[ΩΩ]|ohms?|[pnuµμ]?F|[pnuµμ]?H|ms|[uµμ]?s|ns|°?C|dB|mm|cm|mil|%|pct)$"
+)
+TOC_PIN_TOKEN_RE = re.compile(
+    r"^(?:[A-Z][A-Z0-9]*_[A-Z0-9_]+|VIN|VOUT|VDD|VSS|GND|PGND|AGND|DGND|VCC|VSYS|VBAT|VREF|VBUS|EN|nEN|SW|LX|FB|SDA|SCL|SCK|CS|SS|INT|RST|GPIO|IO)$"
+)
+TOC_COUNT_LABEL_RE = re.compile(
+    r"^(?:output|input|channels?|cells?|phases?|rails?|bumps?|bits?|bytes?|samples?|stages?|wires?|ports?|modes?)(?:\s|$)",
+    re.I,
+)
+OVERLINE_WARN_RE = re.compile(r"^Detected \d+ potential vector overline\(s\)")
+
+
+def _extract_toc_clean(doc) -> dict[str, Any]:
+    """Prefer PDF bookmarks, then dot-leader TOC pages, then filtered heuristic headings."""
+    raw = v1.extract_toc(doc)
+    if raw.get("source") == "bookmarks":
+        return raw
+
+    toc_entries: list[dict[str, Any]] = []
+    limit = min(len(doc), 12)
+    last_toc_page = -10
+    for idx in range(limit):
+        text = doc[idx].get_text("text")
+        dot_hits = []
+        for line in text.splitlines():
+            clean = " ".join(line.split())
+            m = TOC_DOT_LINE_RE.match(clean)
+            if not m:
+                continue
+            title = m.group(1).strip(" .-—–_")
+            target = int(m.group(2))
+            if title and 1 <= target <= len(doc):
+                num_m = re.match(r"^(\d+(?:\.\d+)*)\s+", title)
+                level = num_m.group(1).count(".") + 1 if num_m else 1
+                dot_hits.append({"level": level, "title": title, "page": target})
+        has_hdr = bool(TOC_HEADER_RE.search(text))
+        is_toc = (has_hdr and len(dot_hits) >= 2) or (idx <= last_toc_page + 1 and len(dot_hits) >= 3) or len(dot_hits) >= 6
+        if is_toc:
+            toc_entries.extend(dot_hits)
+            last_toc_page = idx
+
+    if toc_entries:
+        return {
+            "source": "heuristic_toc",
+            "scanned_pages": limit,
+            "count": len(toc_entries),
+            "entries": toc_entries[:150],
+        }
+
+    filtered: list[dict[str, Any]] = []
+    for entry in raw.get("entries", []):
+        title = entry["title"].strip()
+        m = re.match(r"^(\d+(?:\.\d+)*)\s+(.+)$", title)
+        if m:
+            num, rest = m.group(1), m.group(2).strip()
+            first = rest.split()[0].strip("(),.;:")
+            if TOC_UNIT_TOKEN_RE.match(first) or TOC_PIN_TOKEN_RE.match(first):
+                continue
+            if "." in num and first == "A":
+                continue
+            if "." not in num and TOC_COUNT_LABEL_RE.match(rest):
+                continue
+        filtered.append(entry)
+    return {
+        "source": raw.get("source", "heuristic_headings"),
+        "scanned_pages": raw.get("scanned_pages", 0),
+        "count": len(filtered),
+        "entries": filtered[:150],
+    }
+
+
+def _has_merged_columns(rows: list[list[str]]) -> bool:
+    for row in rows:
+        for cell in row:
+            if cell and MERGED_COL_RE.search(cell):
+                return True
+    return False
+
+
+def _filter_overline_hints(page, hints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Drop false-positive overlines whose bar fails width ratio or connects to box/wire geometry."""
+    if not hints:
+        return []
+
+    vert_segs: list[tuple[float, float, float]] = []
+    endpoint_segs: list[tuple[float, float, float, float]] = []
+    horiz_segs: list[tuple[float, float, float]] = []
+    tall_rects: list[tuple[float, float, float, float]] = []
+    for d in page.get_drawings() or []:
+        for it in d.get("items") or []:
+            op = it[0]
+            if op == "l":
+                p1, p2 = it[1], it[2]
+                dx = abs(p2.x - p1.x)
+                dy = abs(p2.y - p1.y)
+                if dy >= 1.5:
+                    endpoint_segs.append((p1.x, p1.y, p2.x, p2.y))
+                if dy >= 2.5 and dx <= max(1.5, 0.2 * dy):
+                    vert_segs.append(((p1.x + p2.x) / 2.0, min(p1.y, p2.y), max(p1.y, p2.y)))
+                elif dy <= 1.5 and dx >= 3.5:
+                    horiz_segs.append((min(p1.x, p2.x), max(p1.x, p2.x), (p1.y + p2.y) / 2.0))
+            elif op == "re":
+                r = it[1]
+                rw = r.x1 - r.x0
+                rh = r.y1 - r.y0
+                if rh >= 2.5 and rw >= 2.5:
+                    tall_rects.append((r.x0, r.y0, r.x1, r.y1))
+                    vert_segs.append((r.x0, r.y0, r.y1))
+                    vert_segs.append((r.x1, r.y0, r.y1))
+                elif rw >= 3.5 and rh <= 2.2:
+                    horiz_segs.append((r.x0, r.x1, (r.y0 + r.y1) / 2.0))
+
+    kept: list[dict[str, Any]] = []
+    for h in hints:
+        token = h.get("token", "")
+        wx0, _, wx1, _ = h["bbox"]
+        bx0, by0, bx1, by1 = h["bar_bbox"]
+        by = (by0 + by1) / 2.0
+        word_w = max(wx1 - wx0, 1.0)
+        bar_w = bx1 - bx0
+        ratio = bar_w / word_w
+
+        if "/" in token:
+            parts = [p for p in token.split("/") if p]
+            ok_ratio = 0.6 <= ratio <= 1.4 or any(
+                0.6 <= bar_w / max(word_w * (len(p) / len(token)), 1.0) <= 1.4
+                for p in parts
+            )
+            max_span = word_w * 1.4
+        else:
+            ok_ratio = 0.6 <= ratio <= 1.4
+            max_span = word_w * 1.4
+        if not ok_ratio:
+            continue
+
+        # Reject bars that touch/form a vertical edge, angled polygon corner, or rectangle border.
+        connected = any(
+            (bx0 - 2.0 <= vx <= bx1 + 2.0) and (vy0 - 2.0 <= by <= vy1 + 2.0)
+            for vx, vy0, vy1 in vert_segs
+        ) or any(
+            (abs(ex - bx) <= 2.0 and abs(ey - by) <= 2.0)
+            for x1, y1, x2, y2 in endpoint_segs
+            for ex, ey in ((x1, y1), (x2, y2))
+            for bx in (bx0, bx1)
+        )
+        if connected:
+            continue
+
+        in_rect_edge = any(
+            (bx1 >= rx0 - 2.0 and bx0 <= rx1 + 2.0) and (abs(by - ry0) <= 2.0 or abs(by - ry1) <= 2.0)
+            for rx0, ry0, rx1, ry1 in tall_rects
+        )
+        if in_rect_edge:
+            continue
+
+        # Reject bars that are merely a clipped piece of a longer horizontal wire/rule.
+        extended = any(
+            abs(hy - by) <= 1.5
+            and hx1 >= bx0 - 2.0
+            and hx0 <= bx1 + 2.0
+            and (max(hx1, bx1) - min(hx0, bx0)) > max_span
+            for hx0, hx1, hy in horiz_segs
+        )
+        if extended:
+            continue
+
+        kept.append(h)
+    return kept
 
 
 def _visual_reasons(page, text):
@@ -65,8 +245,10 @@ def _visual_reasons(page, text):
                     for img in page.get_image_info()):
         reasons.append("large_image")
     if not reasons:
-        # Many short vector paths may form a schematic even when headers contain text.
-        count = 0
+        # Pure table gridlines are axis-aligned; schematics, pinouts and vector curves add
+        # diagonal/curved primitives or very high total segment counts.
+        total_items = 0
+        non_axis_items = 0
         for path in page.get_cdrawings():
             bounds = path.get("rect")
             if not bounds:
@@ -74,20 +256,34 @@ def _visual_reasons(page, text):
             center_y = (bounds[1] + bounds[3]) / 2
             if not 0.10 * page.cropbox.height < center_y < 0.90 * page.cropbox.height:
                 continue  # running logos can contain hundreds of small paths
-            count += len(path.get("items", []))
-            if count >= 60:
+            for it in path.get("items", []):
+                total_items += 1
+                op = it[0]
+                if op == "l":
+                    p1, p2 = it[1], it[2]
+                    if abs(p2[0] - p1[0]) > 1.0 and abs(p2[1] - p1[1]) > 1.0:
+                        non_axis_items += 1
+                elif op != "re":
+                    non_axis_items += 1
+            if non_axis_items >= 60 or total_items >= 600:
                 reasons.append("dense_vectors")
                 break
     return reasons
 
 
-def _nearby_lines(page, bbox):
-    """Keep adjacent, horizontally overlapping lines as hints, not inferred ratings."""
+def _nearby_lines(page, bbox, prev_bboxes: list[tuple[float, float, float, float]] | tuple = ()):
+    """Keep adjacent, horizontally overlapping lines as hints, stopping at preceding tables."""
     x0, top, x1, _ = bbox
     if top <= page.bbox[1] or x0 >= x1:
         return []
+    min_top = max(page.bbox[1], top - 75)
+    for px0, _, px1, py1 in prev_bboxes:
+        if px1 > x0 - 4 and px0 < x1 + 4 and py1 <= top + 1:
+            min_top = max(min_top, py1)
+    if min_top >= top:
+        return []
     # A small horizontal allowance keeps the first glyph when the grid is inset.
-    region = page.within_bbox((x0 - 4, max(page.bbox[1], top - 75), x1 + 4, top), strict=False)
+    region = page.within_bbox((x0 - 4, min_top, x1 + 4, top), strict=False)
     lines = [line.strip() for line in region.extract_text(y_tolerance=4).splitlines() if line.strip()][-4:]
     return lines if any(CONDITION.search(line) for line in lines) else []
 
@@ -96,23 +292,45 @@ def cmd_extract(args):
     if not args.tables or args.legacy_tables or v1.pdfplumber is None:
         return v1.cmd_extract(args)
     raw = v1.cmd_extract(argparse.Namespace(**{**vars(args), "tables": False, "format": "json"}))
-    with v1.pdfplumber.open(args.pdf) as pdf:
+    with fitz.open(args.pdf) as fz_doc, v1.pdfplumber.open(args.pdf) as pdf:
+        toc_entries = _extract_toc_clean(fz_doc)["entries"]
         for item in raw["pages"]:
+            fz_page = fz_doc[item["page"] - 1]
             page = pdf.pages[item["page"] - 1]
+            item["section_hint"] = v1.find_section_for_page(toc_entries, item["page"])
+            filtered_hints = _filter_overline_hints(fz_page, item.get("overline_hints", []))
+            item["overline_hints"] = filtered_hints
+            item["warnings"] = [w for w in item["warnings"] if not OVERLINE_WARN_RE.match(w)]
+            if filtered_hints:
+                sample = ", ".join(h["token"] for h in filtered_hints[:8])
+                item["warnings"].append(
+                    f"Detected {len(filtered_hints)} potential vector overline(s) above tokens ({sample}); render page to verify active-low polarity."
+                )
             item["table_contexts"] = []
             if re.search(r"\bcontinued\b|续表|[（(]续[)）]", item["text"], re.I):
                 item["warnings"].append("Possible continuation. Check the preceding page for table conditions.")
             if any("symbol" in c["fontname"].lower() for c in page.chars):
                 item["warnings"].append("Symbol font present. Verify printed unit glyphs on the rendered page.")
-            for table in page.find_tables():
+            found = sorted(page.find_tables(), key=lambda t: (t.bbox[1], t.bbox[0]))
+            prev_bboxes: list[tuple[float, float, float, float]] = []
+            for table in found:
                 rows = [[" ".join((cell or "").split()) for cell in row] for row in table.extract()]
                 if len(rows) < 2 or max(map(len, rows)) < 2 or not any(map(any, rows)):
                     continue
+                merged = _has_merged_columns(rows)
                 item["tables"].append(rows)
+                table_index = len(item["tables"])
                 item["table_contexts"].append({
-                    "table_index": len(item["tables"]), "bbox": list(table.bbox),
-                    "preceding_lines": _nearby_lines(page, table.bbox),
+                    "table_index": table_index,
+                    "bbox": list(table.bbox),
+                    "preceding_lines": _nearby_lines(page, table.bbox, prev_bboxes),
+                    "suspect_merged_columns": merged,
                 })
+                if merged:
+                    item["warnings"].append(
+                        f"Table {table_index} may have merged columns (e.g. 'MIN TYP MAX' in one cell); render page to verify visually."
+                    )
+                prev_bboxes.append(tuple(table.bbox))
     if args.format != "md":
         return raw
     chunks = [f"# Extracted Datasheet Pages: {Path(args.pdf).name}"]
@@ -125,6 +343,8 @@ def cmd_extract(args):
         chunks.extend(["### Text", page["text"].strip()])
         for ctx, table in zip(page["table_contexts"], page["tables"]):
             chunks.append(f"#### Table {ctx['table_index']} (Page {page['page']})")
+            if ctx.get("suspect_merged_columns"):
+                chunks.append("> Warning: suspect merged columns; verify column alignment visually.")
             chunks.extend("> Nearby text: " + line for line in ctx["preceding_lines"])
             chunks.append(v1.table_to_markdown(table))
     return "\n\n".join(chunks)
@@ -134,6 +354,7 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     summary = v1.cmd_summary(argparse.Namespace(pdf=args.pdf, scan_pages=args.scan_pages))
     pdf_path = Path(args.pdf).resolve()
     with fitz.open(pdf_path) as doc:
+        toc = _extract_toc_clean(doc)
         texts = []
         visual = {}
         packages = {}
@@ -157,7 +378,6 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     low_text_pages = [
         i + 1 for i, t in enumerate(texts) if len(t.strip()) < 40
     ]
-    toc = summary["toc"]
     toc_entries = [
         {"l": e["level"], "t": e["title"][:80], "p": e["page"]}
         for e in toc.get("entries", [])
@@ -188,7 +408,7 @@ def cmd_find(args: argparse.Namespace) -> dict[str, Any]:
     patterns = [(p, re.compile(p, flags)) for p in args.pattern]
     pdf_path = Path(args.pdf).resolve()
     with fitz.open(pdf_path) as doc:
-        toc_entries = v1.extract_toc(doc)["entries"]
+        toc_entries = _extract_toc_clean(doc)["entries"]
         page_lines = [doc[i].get_text("text").splitlines() for i in range(len(doc))]
     results = []
     for raw, rx in patterns:

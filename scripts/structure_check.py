@@ -57,8 +57,11 @@ def _pin_id(value: Any) -> str:
 
 def check_pins(data: dict[str, Any]) -> dict[str, Any]:
     pins = data.get("pins", [])
+    if not pins:
+        return {"pin_count": 0, "terminal_count": 0, "pad_count": 0,
+                "issues": ["no pins to check"], "ok": False}
     allow = {n.upper() for n in data.get("allow_repeat", [])} | DEFAULT_REPEAT
-    issues = [] if pins else ["no pins to check"]
+    issues: list[str] = []
     nums = Counter(_pin_id(p.get("number")) for p in pins)
     for number, count in nums.items():
         if not number or number == "0":
