@@ -95,7 +95,8 @@ class PdfInspect(unittest.TestCase):
         cls.tmp.cleanup()
 
     def _parity(self, *args: str):
-        a = run(SCRIPTS / "pdf_inspect.py", *args)
+        legacy = ["--legacy-tables"] if args[0] == "extract" else []
+        a = run(SCRIPTS / "pdf_inspect.py", *args, *legacy)
         b = run(LIB / "pdf_inspect_v1.py", *args)
         self.assertEqual(a.returncode, b.returncode, args)
         self.assertEqual(a.stdout, b.stdout, args)
@@ -136,6 +137,8 @@ class PdfInspect(unittest.TestCase):
             self.assertTrue(all(Path(p).exists() for p in paths))
 
     def test_scan_real_corpus(self):
+        if not self.pdfs[1:]:
+            self.skipTest("Optional local PDF corpus not present")
         for pdf in self.pdfs[1:]:
             with self.subTest(pdf=pdf.name):
                 r = js(SCRIPTS / "pdf_inspect.py", "scan", str(pdf))
@@ -285,9 +288,10 @@ class StructureCheck(unittest.TestCase):
     S = SCRIPTS / "structure_check.py"
 
     def _run(self, kind: str, data: dict) -> dict:
-        with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False, encoding="utf-8") as f:
-            json.dump(data, f)
-        return js(self.S, kind, f.name)
+        with tempfile.TemporaryDirectory() as folder:
+            src = Path(folder) / "input.json"
+            src.write_text(json.dumps(data), encoding="utf-8")
+            return js(self.S, kind, str(src))
 
     def test_pins(self):
         ok = self._run("pins", {"package_pins": 4, "pins": [{"number": i, "name": n} for i, n in

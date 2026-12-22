@@ -2,8 +2,7 @@
 """datasheet-reader V3 PDF entry point.
 
 Thin wrapper around the V1.4 inspector (scripts/lib/pdf_inspect_v1.py, kept
-byte-identical). The original commands `summary / search / extract / render`
-are passed through unchanged. V3 adds batch commands that cut tool round trips:
+byte-identical). Summary, search and plain render retain the original interface. V3 adds batch commands that cut tool round trips:
 
   scan    one call: doc identity + compact TOC + page map of the usual sections
   find    several regex patterns in a single pass over the PDF
@@ -16,6 +15,7 @@ import argparse
 import json
 import re
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -45,15 +45,109 @@ SECTION_TOPICS: dict[str, str] = {
 }
 
 
-def _page_texts(doc: "fitz.Document") -> list[str]:
-    return [doc[i].get_text("text") for i in range(len(doc))]
+PACKAGE = re.compile(
+    r"(?<![A-Z0-9])(?:(?:[VLHTWUXF]{0,3}|PQ|MQ)(?:QFN|QFP|DFN|BGA|CSP|SOP|SON)|SOIC|SOT|(?-i:TO)(?=-?\d)|DIP|TSSOP|MSOP)"
+    r"(?:[- ]?\d{1,3}(?:-\d{1,3})?[A-Z]?)?(?![A-Z0-9])", re.I)
+CONDITION = re.compile(
+    r"unless|specified|conditions?|[<>≤≥=±]|test temperature|除非|条件|另有|另行|如无|典型值", re.I)
+
+
+def _visual_reasons(page, text):
+    reasons = []
+    if any("symbol" in font[3].lower() for font in page.get_fonts()) or re.search(
+            r"[\x00-\x08\x0b\x0c\x0e-\x1f\ue000-\uf8ff\ufffd]", text):
+        reasons.append("symbol_or_encoding_risk")
+    if len(text.strip()) < 40:
+        reasons.append("little_text")
+    rect = page.rect
+    area = rect.get_area()
+    if area and any((fitz.Rect(img["bbox"]) * page.rotation_matrix & rect).get_area() >= area * 0.35
+                    for img in page.get_image_info()):
+        reasons.append("large_image")
+    if not reasons:
+        # Many short vector paths may form a schematic even when headers contain text.
+        count = 0
+        for path in page.get_cdrawings():
+            bounds = path.get("rect")
+            if not bounds:
+                continue
+            center_y = (bounds[1] + bounds[3]) / 2
+            if not 0.10 * page.cropbox.height < center_y < 0.90 * page.cropbox.height:
+                continue  # running logos can contain hundreds of small paths
+            count += len(path.get("items", []))
+            if count >= 60:
+                reasons.append("dense_vectors")
+                break
+    return reasons
+
+
+def _nearby_lines(page, bbox):
+    """Keep adjacent, horizontally overlapping lines as hints, not inferred ratings."""
+    x0, top, x1, _ = bbox
+    if top <= page.bbox[1] or x0 >= x1:
+        return []
+    # A small horizontal allowance keeps the first glyph when the grid is inset.
+    region = page.within_bbox((x0 - 4, max(page.bbox[1], top - 75), x1 + 4, top), strict=False)
+    lines = [line.strip() for line in region.extract_text(y_tolerance=4).splitlines() if line.strip()][-4:]
+    return lines if any(CONDITION.search(line) for line in lines) else []
+
+
+def cmd_extract(args):
+    if not args.tables or args.legacy_tables or v1.pdfplumber is None:
+        return v1.cmd_extract(args)
+    raw = v1.cmd_extract(argparse.Namespace(**{**vars(args), "tables": False, "format": "json"}))
+    with v1.pdfplumber.open(args.pdf) as pdf:
+        for item in raw["pages"]:
+            page = pdf.pages[item["page"] - 1]
+            item["table_contexts"] = []
+            if re.search(r"\bcontinued\b|续表|[（(]续[)）]", item["text"], re.I):
+                item["warnings"].append("Possible continuation. Check the preceding page for table conditions.")
+            if any("symbol" in c["fontname"].lower() for c in page.chars):
+                item["warnings"].append("Symbol font present. Verify printed unit glyphs on the rendered page.")
+            for table in page.find_tables():
+                rows = [[" ".join((cell or "").split()) for cell in row] for row in table.extract()]
+                if len(rows) < 2 or max(map(len, rows)) < 2 or not any(map(any, rows)):
+                    continue
+                item["tables"].append(rows)
+                item["table_contexts"].append({
+                    "table_index": len(item["tables"]), "bbox": list(table.bbox),
+                    "preceding_lines": _nearby_lines(page, table.bbox),
+                })
+    if args.format != "md":
+        return raw
+    chunks = [f"# Extracted Datasheet Pages: {Path(args.pdf).name}"]
+    for page in raw["pages"]:
+        chunks.append(f"## Page {page['page']} — {page['section_hint']}")
+        chunks.extend(f"> {warning}" for warning in page["warnings"])
+        if page["footnote_candidates"]:
+            chunks.append("**Detected Footnote/Note Candidates:**")
+            chunks.extend("- " + note for note in page["footnote_candidates"])
+        chunks.extend(["### Text", page["text"].strip()])
+        for ctx, table in zip(page["table_contexts"], page["tables"]):
+            chunks.append(f"#### Table {ctx['table_index']} (Page {page['page']})")
+            chunks.extend("> Nearby text: " + line for line in ctx["preceding_lines"])
+            chunks.append(v1.table_to_markdown(table))
+    return "\n\n".join(chunks)
 
 
 def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
     summary = v1.cmd_summary(argparse.Namespace(pdf=args.pdf, scan_pages=args.scan_pages))
     pdf_path = Path(args.pdf).resolve()
     with fitz.open(pdf_path) as doc:
-        texts = _page_texts(doc)
+        texts = []
+        visual = {}
+        packages = {}
+        for number, page in enumerate(doc, 1):
+            text = page.get_text("text")
+            texts.append(text)
+            reasons = _visual_reasons(page, text)
+            if reasons:
+                visual[number] = reasons
+            for match in PACKAGE.finditer(text):
+                name = match[0].upper().replace(" ", "-")
+                pages = packages.setdefault(name, [])
+                if len(pages) < args.max_pages_per_topic and (not pages or pages[-1] != number):
+                    pages.append(number)
     section_map: dict[str, list[int]] = {}
     for topic, pat in SECTION_TOPICS.items():
         rx = re.compile(pat, re.IGNORECASE)
@@ -75,14 +169,17 @@ def cmd_scan(args: argparse.Namespace) -> dict[str, Any]:
         "title": summary["metadata"].get("title", ""),
         "identifiers": summary["detected_identifiers"][:8],
         "dates": summary["detected_dates"][:5],
-        "ordering_pages": summary["ordering_info_candidate_pages"][:8],
+        "ordering_pages": sorted(set(summary["ordering_info_candidate_pages"] + section_map.get("ordering", [])))[:args.max_pages_per_topic],
+        "packages": packages,
+        "render_pages": list(visual),
+        "render_reasons": visual,
         "low_text_pages": low_text_pages[:40],
         "toc_source": toc.get("source"),
         "toc": toc_entries,
         "section_map": section_map,
         "first_page_text": texts[0][: args.first_page_chars] if texts else "",
         "note": "section_map lists pages whose text matches each topic; headings in running "
-        "headers can create false hits. low_text_pages are likely scanned/figure-only: render them.",
+        "headers can create false hits. packages and render_pages are candidates. Confirm variant and diagram on the page.",
     }
 
 
@@ -140,25 +237,34 @@ def cmd_render(args: argparse.Namespace) -> dict[str, Any]:
         if not args.pages:
             raise ValueError("render needs --pages or --spec")
         return v1.cmd_render(args)
+    if args.pages or args.crop:
+        raise ValueError("Use --spec alone or --pages with optional --crop.")
     images = []
-    for n, (pages, crop, dpi) in enumerate(_parse_render_spec(args.spec, args.dpi), 1):
-        res = v1.cmd_render(
-            argparse.Namespace(pdf=args.pdf, pages=pages, dpi=dpi, crop=crop, out_dir=args.out_dir)
-        )
-        for img in res["images"]:
-            if crop:  # avoid collisions when the same page is cropped several times
+    dest = Path(args.out_dir).resolve()
+    dest.mkdir(parents=True, exist_ok=True)
+    specs = _parse_render_spec(args.spec, args.dpi)
+    with tempfile.TemporaryDirectory(dir=dest) as tmp:
+        for n, (pages, crop, dpi) in enumerate(specs, 1):
+            if dpi <= 0:
+                raise ValueError("DPI must be positive.")
+            res = v1.cmd_render(argparse.Namespace(pdf=args.pdf, pages=pages, dpi=dpi,
+                                                    crop=crop, out_dir=tmp))
+            for img in res["images"]:
                 src = Path(img["path"])
-                dst = src.with_name(f"{src.stem}{n}{src.suffix}")
+                dst = dest / f"{src.stem}_{n:02d}_{dpi}dpi.png"
                 src.replace(dst)
-                img["path"] = str(dst)
-                img["crop"] = crop
-            images.append(img)
+                img.update(path=str(dst), spec_index=n, crop=crop)
+                images.append(img)
     return {"file": str(Path(args.pdf).resolve()), "rendered_count": len(images), "images": images}
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = v1.build_parser()
     sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+
+    ext = sub.choices["extract"]
+    ext.add_argument("--legacy-tables", action="store_true", help="Use original table output without context.")
+    ext.set_defaults(func=cmd_extract)
 
     # Extend V1 render with --spec (V1 behaviour unchanged when --spec is absent).
     p_ren = sub.choices["render"]
@@ -192,7 +298,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         result = args.func(args)
-    except (FileNotFoundError, ValueError, RuntimeError) as exc:
+    except (FileNotFoundError, ValueError, RuntimeError, re.error) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
     text = result if isinstance(result, str) else json.dumps(result, ensure_ascii=False, indent=2)
