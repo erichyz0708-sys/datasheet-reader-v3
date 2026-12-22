@@ -44,29 +44,74 @@ def _int(v: Any) -> int | None:
     return int(s, 0)
 
 
+PAD_IDS = {"EP", "EPAD", "DAP", "TAB", "PAD", "THERMAL_PAD"}
+
+
+def _pin_id(value: Any) -> str:
+    text = str(value if value is not None else "").strip().upper()
+    match = re.fullmatch(r"([A-Z]*)([0-9]+)", text)
+    if match:
+        return match[1] + str(int(match[2]))
+    return text
+
+
 def check_pins(data: dict[str, Any]) -> dict[str, Any]:
     pins = data.get("pins", [])
     allow = {n.upper() for n in data.get("allow_repeat", [])} | DEFAULT_REPEAT
-    issues: list[str] = []
-    nums = Counter(str(p.get("number")).strip() for p in pins)
-    for n, c in nums.items():
-        if c > 1:
-            issues.append(f"pin number {n} appears {c} times")
-    names = Counter(str(p.get("name", "")).strip().upper() for p in pins)
-    for n, c in names.items():
-        base = re.sub(r"\d+$", "", n)
-        if c > 1 and n not in allow and base not in allow:
-            issues.append(f"pin name {n} appears {c} times (check if intentional)")
+    issues = [] if pins else ["no pins to check"]
+    nums = Counter(_pin_id(p.get("number")) for p in pins)
+    for number, count in nums.items():
+        if not number or number == "0":
+            issues.append(f"invalid pin number {number!r}")
+        if count > 1:
+            issues.append(f"pin number {number} appears {count} times")
+    names = Counter(str(p.get("name") or "").strip().upper() for p in pins)
+    for name, count in names.items():
+        if not name:
+            issues.append("missing pin name")
+        elif count > 1 and name not in allow and re.sub(r"\d+$", "", name) not in allow:
+            issues.append(f"pin name {name} appears {count} times (check if intentional)")
+    # Only unnumbered pad labels are extra. A numbered pad is a regular terminal.
+    terminals = set(nums) - PAD_IDS
     pkg = data.get("package_pins")
     if pkg is not None:
-        numeric = sorted(int(n) for n in nums if n.isdigit())
-        missing = sorted(set(range(1, int(pkg) + 1)) - set(numeric))
-        extra = [n for n in numeric if n > int(pkg)]
-        if missing:
-            issues.append(f"missing pin numbers vs package ({pkg}): {missing[:30]}")
-        if extra:
-            issues.append(f"pin numbers beyond package size: {extra}")
-    return {"pin_count": len(pins), "issues": issues, "ok": not issues}
+        size = int(pkg)
+        if size <= 0:
+            issues.append("package_pins must be positive")
+        elif all(n.isdigit() for n in terminals):
+            numeric = {int(n) for n in terminals}
+            missing = sorted(set(range(1, size + 1)) - numeric)
+            extra = sorted(n for n in numeric if n > size)
+            if missing:
+                issues.append(f"missing pin numbers vs package ({size}): {missing[:30]}")
+            if extra:
+                issues.append(f"pin numbers beyond package size: {extra}")
+        elif not all(re.fullmatch(r"[A-Z]+[1-9][0-9]*", n) for n in terminals):
+            issues.append("mixed or invalid terminal identifiers")
+        elif len(terminals) != size:
+            issues.append(f"expected {size} distinct balls, found {len(terminals)}")
+    return {"pin_count": len(pins), "terminal_count": len(terminals),
+            "pad_count": sum(nums[n] for n in PAD_IDS), "issues": issues, "ok": not issues}
+
+
+def _reset(value: Any, width: int) -> tuple[int, int]:
+    """Return reset value and mask of known bits for decimal, hex and binary literals."""
+    text = str(value).strip().lower().replace("_", "")
+    if value is None or text in {"", "x", "?", "unknown"}:
+        return 0, 0
+    limit = (1 << width) - 1
+    if text.startswith(("0x", "0b")) and re.search(r"[x?]", text[2:]):
+        base = 16 if text.startswith("0x") else 2
+        digits = text[2:]
+        zero = re.sub("[x?]", "0", digits)
+        ones = re.sub("[x?]", "f" if base == 16 else "1", digits)
+        result = int(zero, base)
+        known = limit & ~(result ^ int(ones, base))
+    else:
+        result, known = _int(value), limit
+    if result is None or not 0 <= result <= limit:
+        raise ValueError(f"reset {value} does not fit {width} bits")
+    return result, known
 
 
 def check_regs(data: dict[str, Any]) -> dict[str, Any]:
@@ -74,36 +119,41 @@ def check_regs(data: dict[str, Any]) -> dict[str, Any]:
     for reg in data.get("registers", []):
         name = reg.get("name", "?")
         width = int(reg.get("width", 8))
+        if width <= 0:
+            raise ValueError("register width must be positive")
         issues: list[str] = []
         owner: dict[int, str] = {}
-        derived_reset = 0
-        reset_known = True
+        compared = 0
+        try:
+            reset, known = _reset(reg.get("reset"), width)
+        except ValueError as exc:
+            issues.append(str(exc))
+            reset, known = 0, 0
         for f in reg.get("fields", []):
             msb, lsb = int(f["msb"]), int(f["lsb"])
-            if msb < lsb:
-                msb, lsb = lsb, msb
-                issues.append(f"{f.get('name')}: msb<lsb given, swapped")
-            if msb >= width:
-                issues.append(f"{f.get('name')}: bit {msb} exceeds width {width}")
-            for b in range(lsb, msb + 1):
-                if b in owner:
-                    issues.append(f"bit {b} claimed by {owner[b]} and {f.get('name')}")
-                owner[b] = f.get("name", "?")
-            fr = _int(f.get("reset"))
-            if fr is None:
-                reset_known = False
-            else:
-                if fr >= (1 << (msb - lsb + 1)):
-                    issues.append(f"{f.get('name')}: reset {f.get('reset')} does not fit [{msb}:{lsb}]")
-                derived_reset |= (fr & ((1 << (msb - lsb + 1)) - 1)) << lsb
+            if not 0 <= lsb <= msb < width:
+                issues.append(f"{f.get('name')}: invalid bit range [{msb}:{lsb}] for width {width}")
+                continue
+            for bit in range(lsb, msb + 1):
+                if bit in owner:
+                    issues.append(f"bit {bit} claimed by {owner[bit]} and {f.get('name')}")
+                owner[bit] = f.get("name", "?")
+            try:
+                field, mask = _reset(f.get("reset"), msb - lsb + 1)
+            except ValueError as exc:
+                issues.append(f"{f.get('name')}: {exc}")
+                continue
+            shared = known & (mask << lsb)
+            compared |= shared
+            if (reset ^ (field << lsb)) & shared:
+                issues.append(f"{f.get('name')}: reset differs from register at [{msb}:{lsb}]")
         gaps = [b for b in range(width) if b not in owner]
         if gaps:
             issues.append(f"undocumented bits (not even 'Reserved'): {gaps}")
-        reg_reset = _int(reg.get("reset"))
-        if reg_reset is not None and reset_known and not gaps and reg_reset != derived_reset:
-            issues.append(f"register reset 0x{reg_reset:X} != fields combined 0x{derived_reset:X}")
-        out.append({"register": name, "issues": issues, "ok": not issues})
-    return {"registers": out, "ok": all(r["ok"] for r in out)}
+        out.append({"register": name, "issues": issues, "ok": not issues,
+                    "reset_compared_mask": hex(compared)})
+    return {"registers": out, "ok": bool(out) and all(r["ok"] for r in out),
+            "issues": [] if out else ["no registers to check"]}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -119,7 +169,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         data = json.loads(Path(a.json_file).read_text(encoding="utf-8"))
         res = check_pins(data) if a.kind == "pins" else check_regs(data)
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         sys.stderr.write(f"Error: {exc}\n")
         return 1
     sys.stdout.write(json.dumps(res, ensure_ascii=False, indent=2) + "\n")
